@@ -62,6 +62,7 @@ from .exceptions import (
     VolumePathNotFoundException,
     SecretException,
     SecretNotFoundException,
+    WriteFilesException,
 )
 from .sandbox.commands.command_handle import (
     CommandExitException,
@@ -78,6 +79,7 @@ from .sandbox.filesystem.filesystem import (
     FileType,
     WriteData,
     WriteInfo,
+    WriteFileFailure,
 )
 from .sandbox.filesystem.watch_handle import (
     FilesystemEvent,
@@ -251,6 +253,7 @@ __all__ = [
     "FilesystemEventType",
     "EntryInfo",
     "WriteInfo",
+    "WriteFileFailure",
     "WriteData",
     "AsyncWriteData",
     "FileType",
@@ -286,6 +289,7 @@ __all__ = [
     "AsyncSecretPaginator",
     "SecretException",
     "SecretNotFoundException",
+    "WriteFilesException",
     # Snapshot
     "SnapshotInfo",
     "SnapshotMode",

@@ -51,7 +51,9 @@ import {
   FileNotFoundError,
   InvalidArgumentError,
   TemplateError,
+  WriteFilesError,
 } from '../../errors'
+import type { WriteFileFailure } from '../../errors'
 import {
   BufferedUploadData,
   isStreamableData,
@@ -59,6 +61,9 @@ import {
   toUploadBody,
   UploadData,
 } from '../../utils'
+
+export { WriteFilesError } from '../../errors'
+export type { WriteFileFailure } from '../../errors'
 
 const FILESYSTEM_HTTP_ERROR_MAP: Record<number, (message: string) => Error> = {
   404: (message: string) => new FileNotFoundError(message),
@@ -237,6 +242,53 @@ function metadataHeaders(
     headers[`${METADATA_HEADER_PREFIX}${key}`] = value
   }
   return headers
+}
+
+/**
+ * Collapse batch entries that target the same path: the LAST entry for a path
+ * wins and only it is uploaded. The first-seen position of each path is kept,
+ * so the returned list follows the caller's order with duplicates removed.
+ *
+ * This must run before any request body is prepared: streamed data
+ * (`ReadableStream` / `AsyncIterable`) is single-use, so preparing the body of
+ * a dropped duplicate could consume a producer that is never sent.
+ */
+function dedupeWriteEntries(entries: WriteEntry[]): WriteEntry[] {
+  const byPath = new Map<string, WriteEntry>()
+  for (const entry of entries) {
+    byPath.set(entry.path, entry)
+  }
+  return [...byPath.values()]
+}
+
+/**
+ * The reason a caller-supplied abort signal rejects with. `abort()` without a
+ * reason defaults to an `AbortError` DOMException on every supported runtime.
+ */
+function getAbortReason(signal: AbortSignal): unknown {
+  return (
+    signal.reason ?? new DOMException('The operation was aborted', 'AbortError')
+  )
+}
+
+/**
+ * Attach the collected batch manifest to an abort rejection reason so the
+ * already-persisted files and the failed/in-flight entries stay observable.
+ * The reason itself is returned so the caller keeps its `AbortError` identity
+ * (and the reference to a custom reason the signal was aborted with).
+ */
+function attachBatchReportToAbortReason(
+  reason: unknown,
+  written: WriteInfo[],
+  failures: WriteFileFailure[]
+): unknown {
+  if (
+    reason !== null &&
+    (typeof reason === 'object' || typeof reason === 'function')
+  ) {
+    Object.assign(reason, { written, failures })
+  }
+  return reason
 }
 
 /**
@@ -639,6 +691,19 @@ export class Filesystem {
 
     if (writeFiles.length === 0) return [] as WriteInfo[]
 
+    const singleFile = typeof pathOrFiles === 'string'
+
+    // Resolve the effective path of every entry and merge entries that target
+    // the same path within this batch: duplicates collapse to the LAST entry
+    // and only it is sent. This happens before any body is taken/built, so a
+    // streamed body on a dropped duplicate is never consumed twice.
+    const entries = dedupeWriteEntries(
+      writeFiles.map((file) => ({
+        path: path ?? (file as WriteEntry).path,
+        data: file.data,
+      }))
+    )
+
     let user = writeOpts?.user
     if (
       user == undefined &&
@@ -661,7 +726,7 @@ export class Filesystem {
     // octet-stream and refuses multipart rather than being silently buffered.
     // Gzip also implies octet-stream (the Content-Encoding header applies to
     // the whole request body). Otherwise an explicit `useOctetStream` wins.
-    const hasStreamableData = writeFiles.some((file) =>
+    const hasStreamableData = entries.some((file) =>
       isStreamableData(file.data)
     )
     const useOctetStream =
@@ -691,7 +756,9 @@ export class Filesystem {
     // metadata is applied to every file in a multi-file upload.
     const extraHeaders = metadataHeaders(metadata)
 
-    const results: WriteInfo[] = []
+    const written: WriteInfo[] = []
+    const failures: WriteFileFailure[] = []
+    const userSignal = writeOpts?.signal
 
     if (useOctetStream) {
       const headers: Record<string, string> = {
@@ -702,82 +769,40 @@ export class Filesystem {
         headers['Content-Encoding'] = 'gzip'
       }
 
-      const uploadResults = await Promise.all(
-        writeFiles.map(async (file) => {
-          const filePath = path ?? (file as WriteEntry).path
-          const { body, streamed, sourceError } = await toUploadBody(
-            file.data,
-            useGzip
-          )
-          // A streamed upload carries no client-side timeout: the socket-write
-          // "wire" isn't observable through fetch, and a stalled producer is
-          // the caller's own code, so a stuck streamed upload is bounded
-          // server-side (or via `writeOpts.signal`). Buffered uploads keep the
-          // normal request timeout.
-          const signal = streamed
-            ? writeOpts?.signal
-            : this.connectionConfig.getSignal(
-                writeOpts?.requestTimeoutMs,
-                writeOpts?.signal
-              )
-
-          const res = await this.envdApi.api
-            .POST('/files', {
-              params: {
-                query: {
-                  path: filePath,
-                  username: user,
-                },
-              },
-              body,
-              headers,
-              signal,
-              fetch: this.uploadFetch,
-              // Streaming request bodies require half-duplex mode.
-              ...(streamed && {
-                duplex: 'half' as const,
-              }),
-            })
-            .catch(async (err) => {
-              // fetch reports an error raised while reading a streamed body as
-              // its own `TypeError`; surface the SDK's own validation error.
-              const invalidChunk = sourceError()
-              if (invalidChunk) {
-                throw invalidChunk
-              }
-              throw await handleEnvdApiFetchError(err, this.checkHealth)
-            })
-
-          const err = await handleFilesystemEnvdApiError(res)
-          if (err) {
-            throw err
-          }
-
-          const files = res.data as WriteInfo[]
-          if (!files || files.length === 0) {
-            throw new Error(
-              'Expected to receive information about written file'
-            )
-          }
-
-          for (const f of files) {
-            f.metadata = mapMetadata(f.metadata)
-          }
-
-          return files
-        })
-      )
-
-      for (const files of uploadResults) {
-        results.push(...files)
+      // Entries are dispatched one at a time and each outcome is collected: a
+      // failed item becomes a failure entry instead of rejecting the whole
+      // batch, and the caller signal is checked before every send so an abort
+      // mid-batch never dispatches the entries still queued.
+      for (const entry of entries) {
+        if (userSignal?.aborted) {
+          break
+        }
+        try {
+          const fileResults = await this.uploadWriteEntry(entry, {
+            user,
+            writeOpts,
+            useGzip,
+            headers,
+          })
+          written.push(...fileResults)
+        } catch (caught) {
+          failures.push({
+            path: entry.path,
+            error: caught instanceof Error ? caught : new Error(String(caught)),
+          })
+        }
       }
     } else {
+      if (userSignal?.aborted) {
+        throw getAbortReason(userSignal)
+      }
+
       const formData = new FormData()
-      for (const file of writeFiles) {
+      for (const file of entries) {
         formData.append(
           'file',
           await toBlob(file.data as BufferedUploadData),
-          (file as WriteEntry).path ?? path!
+          file.path
         )
       }
 
@@ -815,10 +840,115 @@ export class Filesystem {
         f.metadata = mapMetadata(f.metadata)
       }
 
-      results.push(...files)
+      written.push(...files)
     }
 
-    return results.length === 1 && path ? results[0] : results
+    // An abort takes precedence over per-item errors: the caller's abort
+    // reason is the rejection (keeping its `AbortError` identity), while
+    // errors from requests already in flight are recorded in `failures` and
+    // do not replace it. The partial manifest is attached to the reason so
+    // the files already on disk stay observable.
+    if (userSignal?.aborted) {
+      throw attachBatchReportToAbortReason(
+        getAbortReason(userSignal),
+        written,
+        failures
+      )
+    }
+
+    if (failures.length > 0) {
+      if (singleFile) {
+        // The single-file API keeps its historical rejection: the mapped error
+        // of the one request (e.g. `FileNotFoundError`), not a batch error.
+        throw failures[0].error
+      }
+      throw new WriteFilesError(
+        `Failed to write ${failures.length} of ${entries.length} file(s): ${failures[0].error.message}`,
+        { written, failures, cause: failures[0].error }
+      )
+    }
+
+    return singleFile
+      ? written.length === 1 && path
+        ? written[0]
+        : written
+      : written
+  }
+
+  /**
+   * Upload one deduplicated write entry through the octet-stream `/files`
+   * endpoint and return the metadata-mapped `WriteInfo` list from the
+   * response. Throws the mapped transport/HTTP/body error when the entry
+   * fails.
+   */
+  private async uploadWriteEntry(
+    file: WriteEntry,
+    ctx: {
+      user?: string
+      writeOpts?: FilesystemWriteOpts
+      useGzip: boolean
+      headers: Record<string, string>
+    }
+  ): Promise<WriteInfo[]> {
+    const { user, writeOpts, useGzip, headers } = ctx
+    const { body, streamed, sourceError } = await toUploadBody(
+      file.data,
+      useGzip
+    )
+    // A streamed upload carries no client-side timeout: the socket-write
+    // "wire" isn't observable through fetch, and a stalled producer is the
+    // caller's own code, so a stuck streamed upload is bounded server-side
+    // (or via `writeOpts.signal`). Buffered uploads keep the normal request
+    // timeout.
+    const signal = streamed
+      ? writeOpts?.signal
+      : this.connectionConfig.getSignal(
+          writeOpts?.requestTimeoutMs,
+          writeOpts?.signal
+        )
+
+    const res = await this.envdApi.api
+      .POST('/files', {
+        params: {
+          query: {
+            path: file.path,
+            username: user,
+          },
+        },
+        body,
+        headers,
+        signal,
+        fetch: this.uploadFetch,
+        // Streaming request bodies require half-duplex mode.
+        ...(streamed && {
+          duplex: 'half' as const,
+        }),
+      })
+      .catch(async (err) => {
+        // fetch reports an error raised while reading a streamed body as its
+        // own `TypeError`; surface the SDK's own validation error.
+        const invalidChunk = sourceError()
+        if (invalidChunk) {
+          throw invalidChunk
+        }
+        throw await handleEnvdApiFetchError(err, this.checkHealth)
+      })
+
+    const err = await handleFilesystemEnvdApiError(res)
+    if (err) {
+      throw err
+    }
+
+    const files = res.data as WriteInfo[]
+    if (!files || files.length === 0) {
+      throw new Error('Expected to receive information about written file')
+    }
+
+    for (const f of files) {
+      f.metadata = mapMetadata(f.metadata)
+    }
+
+    return files
   }
 
   /**
@@ -830,6 +960,26 @@ export class Filesystem {
    * Writing to a file that already exists overwrites the file.
    *
    * Writing to a file at path that doesn't exist creates the necessary directories.
+   *
+   * Entries are collected one by one: a failure of one entry does not discard
+   * the others. On full success this resolves with one `WriteInfo` per
+   * (deduplicated) entry, in batch order. If one or more entries fail, it
+   * rejects with a {@link WriteFilesError} whose `written` list holds the
+   * `WriteInfo` of every file already persisted (same shape as the resolved
+   * array) and whose `failures` list holds `{ path, error }` for each failed
+   * entry — retry only the failed paths.
+   *
+   * Entries sharing the same `path` are merged within the batch before any
+   * request body is prepared: only the last entry for that path is uploaded,
+   * so streaming bodies of dropped duplicates are never consumed. Two separate
+   * calls to this method (or to `write`) to the same path still overwrite, as
+   * usual — merging is scoped to a single batch.
+   *
+   * Aborting via `opts.signal` stops dispatching entries that have not been
+   * sent yet; the call rejects with the signal's abort reason (its
+   * `AbortError` identity is preserved), with the partial `written` and
+   * `failures` report attached, and errors from requests already in flight do
+   * not replace the abort reason.
    *
    * @param files list of files to write as `WriteEntry` objects, each containing `path` and `data`.
    * @param opts connection options.

@@ -60,6 +60,29 @@ class SandboxException(Exception):
         self.status_code = status_code
 
 
+class WriteFilesException(SandboxException):
+    """
+    Raised by ``Sandbox.files.write_files`` / ``AsyncSandbox.files.write_files``
+    (and the array form of ``files.write``) when one or more entries of a batch
+    could not be written.
+
+    The batch is collected entry by entry, so the caller can see exactly which
+    files are already on disk and retry only the failed paths:
+
+    :param written: ``WriteInfo`` of every entry that succeeded, in
+        deduplicated batch order — the same element shape a successful
+        ``write_files`` call returns (and ``files.write`` returns for one
+        file).
+    :param failures: ``WriteFileFailure`` entries (``path`` + the mapped
+        ``error``) for every entry that failed.
+    """
+
+    def __init__(self, message: str, written: list, failures: list) -> None:
+        super().__init__(message)
+        self.written = written
+        self.failures = failures
+
+
 class TimeoutException(SandboxException):
     """
     Raised when a timeout occurs.

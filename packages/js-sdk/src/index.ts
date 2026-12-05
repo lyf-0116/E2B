@@ -34,7 +34,9 @@ export {
   VolumePathNotFoundError,
   SecretError,
   SecretNotFoundError,
+  WriteFilesError,
 } from './errors'
+export type { WriteFileFailure } from './errors'
 export type { Logger } from './logs'
 export type { UploadData } from './utils'
 

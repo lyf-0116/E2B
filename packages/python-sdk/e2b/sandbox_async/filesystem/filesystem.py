@@ -41,6 +41,7 @@ from e2b.exceptions import (
     InvalidArgumentException,
     SandboxException,
     TemplateException,
+    WriteFilesException,
 )
 from e2b.sandbox.filesystem.filesystem import (
     AsyncFileStreamReader,
@@ -49,6 +50,8 @@ from e2b.sandbox.filesystem.filesystem import (
     AsyncWriteEntry,
     WriteEntry,
     WriteInfo,
+    WriteFileFailure,
+    dedupe_write_entries,
     _to_httpx_file,
     check_stream_upload,
     multipart_body_is_streamed,
@@ -328,14 +331,21 @@ class Filesystem:
 
         :return: Information about the written file
         """
-        result = await self.write_files(
-            [AsyncWriteEntry(path=path, data=data)],
-            user=user,
-            request_timeout=request_timeout,
-            gzip=gzip,
-            use_octet_stream=use_octet_stream,
-            metadata=metadata,
-        )
+        try:
+            result = await self.write_files(
+                [AsyncWriteEntry(path=path, data=data)],
+                user=user,
+                request_timeout=request_timeout,
+                gzip=gzip,
+                use_octet_stream=use_octet_stream,
+                metadata=metadata,
+            )
+        except WriteFilesException as batch_error:
+            # The single-file API keeps its historical rejection: surface the
+            # mapped error of the one request instead of the batch aggregate.
+            if batch_error.failures:
+                raise batch_error.failures[0].error from batch_error
+            raise
 
         if len(result) != 1:
             raise SandboxException("Received unexpected response from write operation")
@@ -373,6 +383,11 @@ class Filesystem:
 
         if len(files) == 0:
             return []
+
+        # Merge entries sharing a path within this batch before any body is
+        # prepared: the last entry for a path wins and streamed bodies of
+        # dropped duplicates are never consumed.
+        files = dedupe_write_entries(files)
 
         validate_metadata(metadata)
 
@@ -418,7 +433,8 @@ class Filesystem:
         # metadata is applied to every file in a multi-file upload.
         extra_headers = metadata_to_headers(metadata)
 
-        results: List[WriteInfo] = []
+        written: List[WriteInfo] = []
+        failures: List[WriteFileFailure] = []
 
         if use_octet_stream:
 
@@ -460,11 +476,22 @@ class Filesystem:
 
                 return [WriteInfo.from_dict(f) for f in write_result]
 
-            upload_results = await asyncio.gather(
-                *[_upload_file(file) for file in files]
-            )
-            for file_results in upload_results:
-                results.extend(file_results)
+            # Entries are awaited one at a time and every outcome is collected:
+            # a failed entry becomes a failure entry instead of surfacing only
+            # the first rejection and losing the files already written.
+            for file in files:
+                try:
+                    file_results = await _upload_file(file)
+                    written.extend(file_results)
+                except Exception as e:
+                    failures.append(
+                        WriteFileFailure(
+                            path=file["path"],
+                            error=(
+                                e if isinstance(e, Exception) else Exception(str(e))
+                            ),
+                        )
+                    )
         else:
             params = {}
             if username:
@@ -510,9 +537,17 @@ class Filesystem:
                     "Expected to receive information about written file"
                 )
 
-            results.extend([WriteInfo.from_dict(f) for f in write_result])
+            written.extend([WriteInfo.from_dict(f) for f in write_result])
 
-        return results
+        if failures:
+            raise WriteFilesException(
+                f"Failed to write {len(failures)} of {len(files)} files: "
+                f"{failures[0].error}",
+                written=written,
+                failures=failures,
+            )
+
+        return written
 
     async def list(
         self,

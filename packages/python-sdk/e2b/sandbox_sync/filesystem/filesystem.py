@@ -38,6 +38,7 @@ from e2b.exceptions import (
     InvalidArgumentException,
     SandboxException,
     TemplateException,
+    WriteFilesException,
 )
 from e2b.sandbox.filesystem.filesystem import (
     EntryInfo,
@@ -46,6 +47,8 @@ from e2b.sandbox.filesystem.filesystem import (
     SyncWriteEntry,
     WriteEntry,
     WriteInfo,
+    WriteFileFailure,
+    dedupe_write_entries,
     _to_httpx_file,
     check_stream_upload,
     multipart_body_is_streamed,
@@ -299,14 +302,21 @@ class Filesystem:
 
         :return: Information about the written file
         """
-        result = self.write_files(
-            [SyncWriteEntry(path=path, data=data)],
-            user=user,
-            request_timeout=request_timeout,
-            gzip=gzip,
-            use_octet_stream=use_octet_stream,
-            metadata=metadata,
-        )
+        try:
+            result = self.write_files(
+                [SyncWriteEntry(path=path, data=data)],
+                user=user,
+                request_timeout=request_timeout,
+                gzip=gzip,
+                use_octet_stream=use_octet_stream,
+                metadata=metadata,
+            )
+        except WriteFilesException as batch_error:
+            # The single-file API keeps its historical rejection: surface the
+            # mapped error of the one request instead of the batch aggregate.
+            if batch_error.failures:
+                raise batch_error.failures[0].error from batch_error
+            raise
 
         if len(result) != 1:
             raise SandboxException("Received unexpected response from write operation")
@@ -344,6 +354,11 @@ class Filesystem:
 
         if len(files) == 0:
             return []
+
+        # Merge entries sharing a path within this batch before any body is
+        # prepared: the last entry for a path wins and streamed bodies of
+        # dropped duplicates are never consumed.
+        files = dedupe_write_entries(files)
 
         validate_metadata(metadata)
 
@@ -389,9 +404,13 @@ class Filesystem:
         # metadata is applied to every file in a multi-file upload.
         extra_headers = metadata_to_headers(metadata)
 
-        results: List[WriteInfo] = []
+        written: List[WriteInfo] = []
+        failures: List[WriteFileFailure] = []
 
         if use_octet_stream:
+            # Entries are uploaded one at a time and every outcome is
+            # collected: a failed entry becomes a failure entry instead of
+            # discarding the files already written.
             for file in files:
                 file_path, file_data = file["path"], file["data"]
 
@@ -405,30 +424,33 @@ class Filesystem:
 
                 is_streamed = not isinstance(file_data, (str, bytes))
                 try:
-                    r = self._envd_api.post(
-                        ENVD_API_FILES_ROUTE,
-                        content=to_upload_body(file_data, gzip),
-                        headers=headers,
-                        params=params,
-                        timeout=None if is_streamed else upload_timeout,
-                    )
-                except httpx.TransportError as e:
-                    raise handle_envd_api_transport_exception_with_health(
-                        e, self._envd_health_api
-                    )
+                    try:
+                        r = self._envd_api.post(
+                            ENVD_API_FILES_ROUTE,
+                            content=to_upload_body(file_data, gzip),
+                            headers=headers,
+                            params=params,
+                            timeout=None if is_streamed else upload_timeout,
+                        )
+                    except httpx.TransportError as e:
+                        raise handle_envd_api_transport_exception_with_health(
+                            e, self._envd_health_api
+                        )
 
-                err = _handle_filesystem_envd_api_exception(r)
-                if err:
-                    raise err
+                    err = _handle_filesystem_envd_api_exception(r)
+                    if err:
+                        raise err
 
-                write_result = r.json()
+                    write_result = r.json()
 
-                if not isinstance(write_result, list) or len(write_result) == 0:
-                    raise SandboxException(
-                        "Expected to receive information about written file"
-                    )
+                    if not isinstance(write_result, list) or len(write_result) == 0:
+                        raise SandboxException(
+                            "Expected to receive information about written file"
+                        )
 
-                results.extend([WriteInfo.from_dict(f) for f in write_result])
+                    written.extend([WriteInfo.from_dict(f) for f in write_result])
+                except Exception as e:
+                    failures.append(WriteFileFailure(path=file_path, error=e))
         else:
             params = {}
             if username:
@@ -474,9 +496,17 @@ class Filesystem:
                     "Expected to receive information about written file"
                 )
 
-            results.extend([WriteInfo.from_dict(f) for f in write_result])
+            written.extend([WriteInfo.from_dict(f) for f in write_result])
 
-        return results
+        if failures:
+            raise WriteFilesException(
+                f"Failed to write {len(failures)} of {len(files)} files: "
+                f"{failures[0].error}",
+                written=written,
+                failures=failures,
+            )
+
+        return written
 
     def list(
         self,

@@ -1,3 +1,5 @@
+import type { WriteInfo } from './sandbox/filesystem'
+
 // Messages of the 502 the proxy in front of envd answers with when the sandbox does
 // not exist anymore (killed or reached its timeout) or when it is running but envd's
 // port is not open (e.g. its network is down).
@@ -50,6 +52,69 @@ export class SandboxError extends Error {
   constructor(message?: string) {
     super(message)
     this.name = 'SandboxError'
+  }
+}
+
+/**
+ * One entry of a batch `writeFiles` call that failed to upload.
+ */
+export interface WriteFileFailure {
+  /**
+   * Resolved target path of the entry that failed (the path sent to envd).
+   */
+  path: string
+  /**
+   * The mapped error that failed the write (HTTP error mapping, fetch/transport
+   * handling and streamed-body validation included).
+   */
+  error: Error
+}
+
+/**
+ * Thrown by the array form of `Filesystem.write` and by `Filesystem.writeFiles`
+ * when one or more entries of a batch could not be written.
+ *
+ * The batch is collected entry by entry instead of failing the whole call at the
+ * first rejection, so the caller can tell exactly which files are already on
+ * disk and retry only the failed paths:
+ *
+ * - {@link WriteFilesError.written} holds the `WriteInfo` of every entry that
+ *   succeeded, in deduplicated batch order — the same element shape a successful
+ *   `writeFiles` call resolves with (and the same shape `write(path, data)`
+ *   resolves with for a single file).
+ * - {@link WriteFilesError.failures} holds every failed entry with its path and
+ *   the error that failed it.
+ *
+ * When the caller aborts the batch through `opts.signal`, the abort reason is
+ * thrown directly (it keeps its `AbortError` identity); the partial `written` and
+ * `failures` report is attached to that reason instead of wrapping it.
+ */
+export class WriteFilesError extends SandboxError {
+  /**
+   * Information about every file successfully written, in deduplicated batch
+   * order. This is the persisted manifest: these paths are already on disk.
+   */
+  readonly written: WriteInfo[]
+  /**
+   * Entries that failed, each with its target path and the error encountered.
+   */
+  readonly failures: WriteFileFailure[]
+
+  constructor(
+    message: string,
+    options: {
+      written: WriteInfo[]
+      failures: WriteFileFailure[]
+      cause?: unknown
+    }
+  ) {
+    super(message)
+    this.name = 'WriteFilesError'
+    this.written = options.written
+    this.failures = options.failures
+    if (options.cause !== undefined) {
+      this.cause = options.cause
+    }
   }
 }
 

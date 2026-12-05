@@ -13,8 +13,10 @@ from typing import (
     Dict,
     Iterable,
     Iterator,
+    List,
     Optional,
     Sequence,
+    TypeVar,
     TypedDict,
     TypeGuard,
     Union,
@@ -102,6 +104,20 @@ class WriteInfo:
             path=payload["path"],
             metadata=map_metadata(payload.get("metadata")),
         )
+
+
+@dataclass
+class WriteFileFailure:
+    """
+     One entry of a batch ``write_files`` call that failed to upload.
+
+     ``path`` is the resolved target path that was sent to envd and ``error`` is
+     the mapped exception that failed the write (HTTP error mapping, transport
+    /health handling or streamed-body validation included).
+    """
+
+    path: str
+    error: Exception
 
 
 @dataclass
@@ -207,6 +223,28 @@ class AsyncWriteEntry(TypedDict):
 
 
 AnyWriteEntry = Union[WriteEntry, SyncWriteEntry, AsyncWriteEntry]
+
+
+WriteEntryT = TypeVar("WriteEntryT", bound=AnyWriteEntry)
+
+
+def dedupe_write_entries(files: Sequence[WriteEntryT]) -> List[WriteEntryT]:
+    """Collapse batch entries that share a ``path``.
+
+    Within one batch the LAST entry for a path wins and only it is uploaded;
+    the first-seen position of each path is kept so the returned order
+    follows the caller's order with duplicates removed.
+
+    This must run before any request body is prepared: streamed data (a
+    file-like object or an iterable of chunks) is single-use, so preparing the
+    body of a dropped duplicate could consume a producer that is never sent.
+    Merging is scoped to a single batch — two separate writes to the same path
+    still overwrite, as usual.
+    """
+    by_path: Dict[str, WriteEntryT] = {}
+    for file in files:
+        by_path[file["path"]] = file
+    return list(by_path.values())
 
 
 class FileStreamReader(Iterator[bytes]):
