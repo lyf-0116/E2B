@@ -68,6 +68,11 @@ from e2b.sandbox.sandbox_api import (
     validate_fork_count,
     validate_paused_retention,
 )
+from e2b.sandbox.lifecycle import (
+    SandboxLifecycleStatus,
+    SandboxRemainingTime,
+    remaining_seconds,
+)
 from e2b.template_async.build_api import delete_template
 from e2b.sandbox_async.paginator import AsyncSandboxPaginator
 
@@ -136,6 +141,54 @@ class SandboxApi(SandboxBase):
             raise SandboxException(f"{res.parsed.message}: Request failed")
 
         return SandboxInfo._from_sandbox_detail(res.parsed)
+
+    @classmethod
+    async def _cls_classify_lifecycle(
+        cls,
+        sandbox_id: str,
+        **opts: Unpack[ApiParams],
+    ) -> SandboxLifecycleStatus:
+        """Classify the control-plane lifecycle without raising for missing/unknown."""
+        try:
+            info = await cls._cls_get_info(sandbox_id, **opts)
+        except SandboxNotFoundException as error:
+            return SandboxLifecycleStatus(
+                phase="recycled", sandbox_id=sandbox_id, error=error
+            )
+        except Exception as error:  # noqa: BLE001 - classification is a decision seam
+            return SandboxLifecycleStatus(
+                phase="unknown", sandbox_id=sandbox_id, error=error
+            )
+
+        return SandboxLifecycleStatus(
+            phase=info.state.value,
+            sandbox_id=sandbox_id,
+            info=info,
+        )
+
+    @classmethod
+    async def _cls_get_remaining_time(
+        cls,
+        sandbox_id: str,
+        **opts: Unpack[ApiParams],
+    ) -> float:
+        """Return authoritative remaining seconds from the control-plane deadline."""
+        result = await cls._cls_get_remaining_time_info(sandbox_id, **opts)
+        return result.remaining_seconds
+
+    @classmethod
+    async def _cls_get_remaining_time_info(
+        cls,
+        sandbox_id: str,
+        **opts: Unpack[ApiParams],
+    ) -> SandboxRemainingTime:
+        info = await cls._cls_get_info(sandbox_id, **opts)
+        return SandboxRemainingTime(
+            remaining_seconds=remaining_seconds(info.end_at),
+            end_at=info.end_at,
+            state=info.state.value,
+            paused_expires_at=info.paused_expires_at,
+        )
 
     @classmethod
     async def _cls_kill(

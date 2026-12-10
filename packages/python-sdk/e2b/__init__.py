@@ -87,6 +87,7 @@ from .sandbox._git import GitBranches, GitFileStatus, GitResetMode, GitStatus
 from .sandbox_sync.git import Git
 from .sandbox.network import ALL_TRAFFIC
 from .sandbox.signature import get_signature
+from .sandbox.lifecycle import SandboxLifecycleStatus, SandboxRemainingTime
 from .sandbox.sandbox_api import (
     GitHubMcpServer,
     GitHubMcpServerConfig,
@@ -230,6 +231,8 @@ __all__ = [
     "SandboxInfo",
     "SandboxInfoLifecycle",
     "SandboxMetrics",
+    "SandboxLifecycleStatus",
+    "SandboxRemainingTime",
     "ProcessInfo",
     "SandboxListOrder",
     "SandboxQuery",

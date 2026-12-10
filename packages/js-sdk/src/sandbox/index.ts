@@ -29,12 +29,13 @@ import {
   SnapshotPaginator,
   CreateSnapshotOpts,
   SandboxPauseOpts,
+  SandboxLifecycleStatus,
 } from './sandboxApi'
 import { getSignature } from './signature'
 import { compareVersions } from '../version'
 import { InvalidArgumentError, SandboxError, TemplateError } from '../errors'
 import { ENVD_DEBUG_FALLBACK, ENVD_DEFAULT_USER } from '../envd/versions'
-import { shellQuote } from '../utils'
+import { shellQuote, timeoutToSeconds } from '../utils'
 
 /**
  * Options for sandbox upload/download URL generation.
@@ -102,6 +103,20 @@ export class Sandbox extends SandboxApi {
   readonly sandboxId: string
 
   /**
+   * Last known expiration deadline for this handle.
+   *
+   * Create/connect responses do not carry the authoritative deadline; call
+   * {@link Sandbox.getInfo} or {@link Sandbox.getRemainingTime} to refresh it.
+   * A successful {@link Sandbox.setTimeout} updates this value immediately from
+   * the requested TTL so local UI does not show a stale deadline.
+   */
+  private _endAt?: Date
+
+  get endAt(): Date | undefined {
+    return this._endAt
+  }
+
+  /**
    * Domain where the sandbox is hosted.
    */
   readonly sandboxDomain: string
@@ -136,6 +151,7 @@ export class Sandbox extends SandboxApi {
       envdVersion: string
       envdAccessToken?: string
       trafficAccessToken?: string
+      endAt?: Date
     }
   ) {
     super()
@@ -144,6 +160,7 @@ export class Sandbox extends SandboxApi {
 
     this.sandboxId = opts.sandboxId
     this.sandboxDomain = opts.sandboxDomain ?? this.connectionConfig.domain
+    this._endAt = opts.endAt
 
     this.envdAccessToken = opts.envdAccessToken
     this.trafficAccessToken = opts.trafficAccessToken
@@ -415,6 +432,28 @@ export class Sandbox extends SandboxApi {
   }
 
   /**
+   * Resolve an interrupted long task back to the same sandbox.
+   *
+   * The control plane is asked for the current lifecycle first. `running` and
+   * `paused` both call {@link Sandbox.connect} with the original ID, so a
+   * timeout pause wakes the original sandbox with its filesystem and installed
+   * dependencies intact. A confirmed recycle or an unknown state rejects with
+   * the original error instead of silently creating a new sandbox.
+   */
+  static async reconnect<S extends typeof Sandbox>(
+    this: S,
+    sandboxId: string,
+    opts?: SandboxConnectOpts
+  ): Promise<InstanceType<S>> {
+    const apiOpts = this.resolveOpts(opts)
+    const status = await this.classifyLifecycle(sandboxId, apiOpts)
+    if (status.phase !== 'running' && status.phase !== 'paused') {
+      throw status.error
+    }
+    return (await this.connect(sandboxId, apiOpts)) as InstanceType<S>
+  }
+
+  /**
    * Fork a running sandbox specified by sandbox ID.
    *
    * The sandbox is checkpointed in place (briefly paused, snapshotted with its
@@ -495,6 +534,23 @@ export class Sandbox extends SandboxApi {
 
     await SandboxApi.connectSandbox(this.sandboxId, this.resolveApiOpts(opts))
 
+    return this
+  }
+
+  /**
+   * Reclassify this handle's sandbox and resume it in place when it is paused.
+   *
+   * The handle identity and sandbox ID stay unchanged. A confirmed recycle or an
+   * unknown control-plane failure rejects with the original error so callers
+   * can apply their existing error policy instead of recreating the sandbox.
+   */
+  async reconnect(opts?: SandboxConnectOpts): Promise<this> {
+    if (this.connectionConfig.debug) {
+      return this
+    }
+
+    const Constructor = this.constructor as typeof Sandbox
+    await Constructor.reconnect(this.sandboxId, this.resolveApiOpts(opts))
     return this
   }
 
@@ -614,11 +670,14 @@ export class Sandbox extends SandboxApi {
       return
     }
 
+    const requestedAt = Date.now()
+    const timeoutSeconds = timeoutToSeconds(timeoutMs)
     await SandboxApi.setTimeout(
       this.sandboxId,
       timeoutMs,
       this.resolveApiOpts(opts)
     )
+    this._endAt = new Date(requestedAt + timeoutSeconds * 1000)
   }
 
   /**
@@ -931,7 +990,38 @@ export class Sandbox extends SandboxApi {
    * @returns information about the sandbox
    */
   async getInfo(opts?: Pick<SandboxOpts, 'requestTimeoutMs' | 'signal'>) {
-    return await SandboxApi.getInfo(this.sandboxId, this.resolveApiOpts(opts))
+    const info = await SandboxApi.getInfo(
+      this.sandboxId,
+      this.resolveApiOpts(opts)
+    )
+    this._endAt = info.endAt
+    return info
+  }
+
+  /**
+   * Classify this handle's sandbox as running, paused, recycled, or unknown.
+   */
+  async classifyLifecycle(
+    opts?: Pick<SandboxOpts, 'requestTimeoutMs' | 'signal'>
+  ): Promise<SandboxLifecycleStatus> {
+    return await SandboxApi.classifyLifecycle(
+      this.sandboxId,
+      this.resolveApiOpts(opts)
+    )
+  }
+
+  /**
+   * Read the authoritative remaining lifetime for this sandbox in milliseconds.
+   */
+  async getRemainingTime(
+    opts?: Pick<SandboxOpts, 'requestTimeoutMs' | 'signal'>
+  ): Promise<number> {
+    const result = await SandboxApi.getRemainingTimeInfo(
+      this.sandboxId,
+      this.resolveApiOpts(opts)
+    )
+    this._endAt = result.endAt
+    return result.remainingMs
   }
 
   /**

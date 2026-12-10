@@ -19,6 +19,7 @@ from e2b.exceptions import (
 )
 from e2b.sandbox.commands.command_handle import CommandExitException
 from e2b.sandbox.main import SandboxOpts
+from e2b.sandbox.lifecycle import SandboxLifecycleStatus
 from e2b.sandbox.sandbox_api import (
     McpServer,
     SandboxIamOpts,
@@ -648,11 +649,13 @@ class AsyncSandbox(SandboxApi):
 
         :param timeout: Timeout for the sandbox in **seconds**
         """
+        requested_at = datetime.datetime.now(datetime.timezone.utc)
         await SandboxApi._cls_set_timeout(
             sandbox_id=self.sandbox_id,
             timeout=timeout,
             **self.connection_config.get_api_params(**opts),
         )
+        self._update_end_at(requested_at + datetime.timedelta(seconds=timeout))
 
     @overload
     async def set_paused_retention(
@@ -842,6 +845,98 @@ class AsyncSandbox(SandboxApi):
             sandbox_id=self.sandbox_id,
             **self.connection_config.get_api_params(**opts),
         )
+
+    @overload
+    async def classify_lifecycle(
+        self,
+        **opts: Unpack[ApiParams],
+    ) -> SandboxLifecycleStatus: ...
+
+    @overload
+    @staticmethod
+    async def classify_lifecycle(
+        sandbox_id: str,
+        **opts: Unpack[ApiParams],
+    ) -> SandboxLifecycleStatus: ...
+
+    @class_method_variant("_cls_classify_lifecycle")
+    async def classify_lifecycle(
+        self,
+        **opts: Unpack[ApiParams],
+    ) -> SandboxLifecycleStatus:
+        """Classify this sandbox as running, paused, recycled, or unknown."""
+        return await SandboxApi._cls_classify_lifecycle(
+            sandbox_id=self.sandbox_id,
+            **self.connection_config.get_api_params(**opts),
+        )
+
+    @overload
+    async def get_remaining_time(
+        self,
+        **opts: Unpack[ApiParams],
+    ) -> float: ...
+
+    @overload
+    @staticmethod
+    async def get_remaining_time(
+        sandbox_id: str,
+        **opts: Unpack[ApiParams],
+    ) -> float: ...
+
+    @class_method_variant("_cls_get_remaining_time")
+    async def get_remaining_time(
+        self,
+        **opts: Unpack[ApiParams],
+    ) -> float:
+        """Return the authoritative remaining lifetime in seconds."""
+        result = await SandboxApi._cls_get_remaining_time_info(
+            sandbox_id=self.sandbox_id,
+            **self.connection_config.get_api_params(**opts),
+        )
+        self._update_end_at(result.end_at)
+        return result.remaining_seconds
+
+    @overload
+    async def reconnect(
+        self,
+        timeout: Optional[int] = None,
+        *,
+        on_resume: Union[SandboxOnResume, SandboxOnResumeOptions, None] = "restore",
+        **opts: Unpack[ApiParams],
+    ) -> Self: ...
+
+    @overload
+    @staticmethod
+    async def reconnect(
+        sandbox_id: str,
+        timeout: Optional[int] = None,
+        *,
+        on_resume: Union[SandboxOnResume, SandboxOnResumeOptions, None] = "restore",
+        **opts: Unpack[ApiParams],
+    ) -> "AsyncSandbox": ...
+
+    @class_method_variant("_cls_reconnect_sandbox")
+    async def reconnect(
+        self,
+        timeout: Optional[int] = None,
+        *,
+        on_resume: Union[SandboxOnResume, SandboxOnResumeOptions, None] = "restore",
+        **opts: Unpack[ApiParams],
+    ) -> Self:
+        """Reclassify this sandbox and resume it in place when paused."""
+        if self.connection_config.debug:
+            return self
+
+        status = await SandboxApi._cls_classify_lifecycle(
+            sandbox_id=self.sandbox_id,
+            **self.connection_config.get_api_params(**opts),
+        )
+        if status.phase not in ("running", "paused"):
+            assert status.error is not None
+            raise status.error
+
+        await self.connect(timeout, on_resume=on_resume, **opts)
+        return self
 
     @overload
     async def get_metrics(
@@ -1259,6 +1354,30 @@ class AsyncSandbox(SandboxApi):
             envd_access_token=envd_access_token,
             traffic_access_token=traffic_access_token,
             connection_config=connection_config,
+        )
+
+    @classmethod
+    async def _cls_reconnect_sandbox(
+        cls,
+        sandbox_id: str,
+        timeout: Optional[int] = None,
+        *,
+        on_resume: Union[SandboxOnResume, SandboxOnResumeOptions, None] = "restore",
+        **opts: Unpack[ApiParams],
+    ) -> "AsyncSandbox":
+        status = await SandboxApi._cls_classify_lifecycle(
+            sandbox_id,
+            **cls._resolve_api_params(**opts),
+        )
+        if status.phase not in ("running", "paused"):
+            assert status.error is not None
+            raise status.error
+
+        return await cls._cls_connect_sandbox(
+            sandbox_id,
+            timeout=timeout,
+            on_resume=on_resume,
+            **opts,
         )
 
     @classmethod

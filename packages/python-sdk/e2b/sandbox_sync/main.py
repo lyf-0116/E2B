@@ -18,6 +18,7 @@ from e2b.exceptions import (
 )
 from e2b.sandbox.commands.command_handle import CommandExitException
 from e2b.sandbox.main import SandboxOpts
+from e2b.sandbox.lifecycle import SandboxLifecycleStatus
 from e2b.sandbox.sandbox_api import (
     McpServer,
     SandboxIamOpts,
@@ -645,11 +646,13 @@ class Sandbox(SandboxApi):
 
         """
 
+        requested_at = datetime.datetime.now(datetime.timezone.utc)
         SandboxApi._cls_set_timeout(
             sandbox_id=self.sandbox_id,
             timeout=timeout,
             **self.connection_config.get_api_params(**opts),
         )
+        self._update_end_at(requested_at + datetime.timedelta(seconds=timeout))
 
     @overload
     def set_paused_retention(
@@ -840,6 +843,98 @@ class Sandbox(SandboxApi):
             sandbox_id=self.sandbox_id,
             **self.connection_config.get_api_params(**opts),
         )
+
+    @overload
+    def classify_lifecycle(
+        self,
+        **opts: Unpack[ApiParams],
+    ) -> SandboxLifecycleStatus: ...
+
+    @overload
+    @staticmethod
+    def classify_lifecycle(
+        sandbox_id: str,
+        **opts: Unpack[ApiParams],
+    ) -> SandboxLifecycleStatus: ...
+
+    @class_method_variant("_cls_classify_lifecycle")
+    def classify_lifecycle(
+        self,
+        **opts: Unpack[ApiParams],
+    ) -> SandboxLifecycleStatus:
+        """Classify this sandbox as running, paused, recycled, or unknown."""
+        return SandboxApi._cls_classify_lifecycle(
+            sandbox_id=self.sandbox_id,
+            **self.connection_config.get_api_params(**opts),
+        )
+
+    @overload
+    def get_remaining_time(
+        self,
+        **opts: Unpack[ApiParams],
+    ) -> float: ...
+
+    @overload
+    @staticmethod
+    def get_remaining_time(
+        sandbox_id: str,
+        **opts: Unpack[ApiParams],
+    ) -> float: ...
+
+    @class_method_variant("_cls_get_remaining_time")
+    def get_remaining_time(
+        self,
+        **opts: Unpack[ApiParams],
+    ) -> float:
+        """Return the authoritative remaining lifetime in seconds."""
+        result = SandboxApi._cls_get_remaining_time_info(
+            sandbox_id=self.sandbox_id,
+            **self.connection_config.get_api_params(**opts),
+        )
+        self._update_end_at(result.end_at)
+        return result.remaining_seconds
+
+    @overload
+    def reconnect(
+        self,
+        timeout: Optional[int] = None,
+        *,
+        on_resume: Union[SandboxOnResume, SandboxOnResumeOptions, None] = "restore",
+        **opts: Unpack[ApiParams],
+    ) -> Self: ...
+
+    @overload
+    @staticmethod
+    def reconnect(
+        sandbox_id: str,
+        timeout: Optional[int] = None,
+        *,
+        on_resume: Union[SandboxOnResume, SandboxOnResumeOptions, None] = "restore",
+        **opts: Unpack[ApiParams],
+    ) -> "Sandbox": ...
+
+    @class_method_variant("_cls_reconnect_sandbox")
+    def reconnect(
+        self,
+        timeout: Optional[int] = None,
+        *,
+        on_resume: Union[SandboxOnResume, SandboxOnResumeOptions, None] = "restore",
+        **opts: Unpack[ApiParams],
+    ) -> Self:
+        """Reclassify this handle's sandbox and resume it in place when paused."""
+        if self.connection_config.debug:
+            return self
+
+        status = SandboxApi._cls_classify_lifecycle(
+            sandbox_id=self.sandbox_id,
+            **self.connection_config.get_api_params(**opts),
+        )
+        if status.phase not in ("running", "paused"):
+            assert status.error is not None
+            raise status.error
+
+        self.connect(timeout, on_resume=on_resume, **opts)
+        return self
 
     @overload
     def get_metrics(
@@ -1255,6 +1350,30 @@ class Sandbox(SandboxApi):
             envd_access_token=envd_access_token,
             traffic_access_token=traffic_access_token,
             connection_config=connection_config,
+        )
+
+    @classmethod
+    def _cls_reconnect_sandbox(
+        cls,
+        sandbox_id: str,
+        timeout: Optional[int] = None,
+        *,
+        on_resume: Union[SandboxOnResume, SandboxOnResumeOptions, None] = "restore",
+        **opts: Unpack[ApiParams],
+    ) -> "Sandbox":
+        status = SandboxApi._cls_classify_lifecycle(
+            sandbox_id,
+            **cls._resolve_api_params(**opts),
+        )
+        if status.phase not in ("running", "paused"):
+            assert status.error is not None
+            raise status.error
+
+        return cls._cls_connect_sandbox(
+            sandbox_id,
+            timeout=timeout,
+            on_resume=on_resume,
+            **opts,
         )
 
     @classmethod

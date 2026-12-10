@@ -1037,6 +1037,45 @@ export type SandboxConnectOpts = ConnectionOpts & {
 export type SandboxState = 'running' | 'paused'
 
 /**
+ * Lifecycle outcome used by {@link SandboxApi.classifyLifecycle}.
+ *
+ * `running` and `paused` both identify the same recoverable sandbox ID.
+ * `recycled` means the control plane no longer has the sandbox (an explicit
+ * kill, a kill-on-timeout, or expiry of paused retention). `unknown` means
+ * the control plane could not answer; callers must not treat that as recycled
+ * or create a replacement.
+ */
+export type SandboxLifecyclePhase = SandboxState | 'recycled' | 'unknown'
+
+/**
+ * A control-plane classification of one sandbox ID.
+ */
+export interface SandboxLifecycleStatus {
+  phase: SandboxLifecyclePhase
+  sandboxId: string
+  state?: SandboxState
+  endAt?: Date
+  pausedExpiresAt?: Date
+  info?: SandboxInfo
+  error?: unknown
+}
+
+/**
+ * Remaining running lifetime reported from the control plane deadline.
+ */
+export interface SandboxRemainingTime {
+  /** Milliseconds until {@link SandboxInfo.endAt}; clamped to zero after expiry. */
+  remainingMs: number
+  endAt: Date
+  state: SandboxState
+  pausedExpiresAt?: Date
+}
+
+export function remainingTimeMs(endAt: Date, now: Date = new Date()): number {
+  return Math.max(0, endAt.getTime() - now.getTime())
+}
+
+/**
  * Sort order for listing sandboxes by start time.
  */
 export type SandboxListOrder = 'asc' | 'desc'
@@ -1752,6 +1791,71 @@ export class SandboxApi extends ClientFactory {
     opts?: SandboxApiOpts
   ): Promise<SandboxInfo> {
     return await this.getInfo(sandboxId, opts)
+  }
+
+  /**
+   * Classify the sandbox lifecycle from the control plane without throwing
+   * for a missing or temporarily unavailable sandbox.
+   *
+   * Use this before an application's generic connection retry or replacement
+   * logic. A `paused` result is still the same sandbox and can be resumed with
+   * {@link Sandbox.connect}; a `recycled` result is unrecoverable and must not
+   * be retried against the old ID. An `unknown` result leaves the decision to
+   * the caller and must never be treated as confirmation that the sandbox was
+   * recycled.
+   */
+  static async classifyLifecycle(
+    sandboxId: string,
+    opts?: SandboxApiOpts
+  ): Promise<SandboxLifecycleStatus> {
+    try {
+      const info = await this.getInfo(sandboxId, opts)
+      return {
+        phase: info.state,
+        sandboxId,
+        state: info.state,
+        endAt: info.endAt,
+        pausedExpiresAt: info.pausedExpiresAt,
+        info,
+      }
+    } catch (error) {
+      if (error instanceof SandboxNotFoundError) {
+        return { phase: 'recycled', sandboxId, error }
+      }
+      return { phase: 'unknown', sandboxId, error }
+    }
+  }
+
+  /**
+   * Read the authoritative remaining running time in milliseconds.
+   *
+   * This always calls the control plane, so it reflects a `setTimeout` or
+   * `setTimeout` renewal made from another process (for example the Python
+   * orchestrator while the JS preview holds the same sandbox ID).
+   */
+  static async getRemainingTime(
+    sandboxId: string,
+    opts?: SandboxApiOpts
+  ): Promise<number> {
+    return (await this.getRemainingTimeInfo(sandboxId, opts)).remainingMs
+  }
+
+  /**
+   * Read the remaining lifetime together with the deadline and current state.
+   */
+  static async getRemainingTimeInfo(
+    sandboxId: string,
+    opts?: SandboxApiOpts
+  ): Promise<SandboxRemainingTime> {
+    const info = await this.getInfo(sandboxId, opts)
+    return {
+      remainingMs: remainingTimeMs(info.endAt),
+      endAt: info.endAt,
+      state: info.state,
+      ...(info.pausedExpiresAt
+        ? { pausedExpiresAt: info.pausedExpiresAt }
+        : {}),
+    }
   }
 
   /**

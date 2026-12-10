@@ -1,5 +1,6 @@
 import urllib.parse
-from typing import Optional, TypedDict
+from datetime import datetime
+from typing import NotRequired, Optional, TypedDict
 
 from packaging.version import Version
 
@@ -22,6 +23,7 @@ class SandboxOpts(TypedDict):
     envd_access_token: Optional[str]
     traffic_access_token: Optional[str]
     connection_config: ConnectionConfig
+    end_at: NotRequired[Optional[datetime]]
 
 
 class SandboxBase(ClientFactory):
@@ -40,6 +42,7 @@ class SandboxBase(ClientFactory):
         sandbox_domain: Optional[str],
         connection_config: ConnectionConfig,
         traffic_access_token: Optional[str] = None,
+        end_at: Optional[datetime] = None,
     ):
         self.__connection_config = connection_config
         self.__sandbox_id = sandbox_id
@@ -47,6 +50,7 @@ class SandboxBase(ClientFactory):
         self.__envd_version = envd_version
         self.__envd_access_token = envd_access_token
         self.__traffic_access_token = traffic_access_token
+        self._end_at = end_at
         self.__envd_api_url = self.connection_config.get_sandbox_url(
             self.sandbox_id, self.sandbox_domain
         )
@@ -98,6 +102,20 @@ class SandboxBase(ClientFactory):
         Unique identifier of the sandbox.
         """
         return self.__sandbox_id
+
+    @property
+    def end_at(self) -> Optional[datetime]:
+        """Last known expiration deadline for this handle.
+
+        The create/connect responses do not include the authoritative deadline.
+        Call :meth:`Sandbox.get_info` or :meth:`Sandbox.get_remaining_time` to
+        refresh it. A successful :meth:`Sandbox.set_timeout` updates this value
+        locally from the requested TTL.
+        """
+        return self._end_at
+
+    def _update_end_at(self, end_at: Optional[datetime]) -> None:
+        self._end_at = end_at
 
     def _file_url(
         self,
